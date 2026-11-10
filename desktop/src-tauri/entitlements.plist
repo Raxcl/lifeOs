@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Mac App Store 版主应用 entitlements（由 scripts/build-appstore.sh 注入构建配置）。
+  普通 DMG 构建不使用此文件，避免沙盒改变现有用户的数据目录位置。
+-->
+<plist version="1.0">
+<dict>
+	<!-- MAS 强制要求：App Sandbox -->
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.application-identifier</key>
+	<string>NH62B9YTY7.com.lifeos.morning-journal</string>
+	<!-- 出站网络：syncthing 连接远端设备、同步服务器登录、本机 REST API 调用 -->
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<!-- 入站网络：syncthing 监听 22000/TCP 同步端口与 21027/UDP 局域网发现广播 -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<!-- 用户通过系统打开面板选择的目录可读写（自定义日记本路径场景） -->
+	<key>com.apple.security.files.user-selected.read-write</key>
+	<true/>
+</dict>
+</plist>

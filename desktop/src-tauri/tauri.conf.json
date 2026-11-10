@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "时光手帐",
-  "version": "0.1.54",
+  "version": "0.1.55",
   "identifier": "com.lifeos.morning-journal",
   "build": {
     "frontendDist": "../app"
@@ -37,6 +37,8 @@
   },
   "bundle": {
     "active": true,
+    "category": "Productivity",
+    "copyright": "Copyright © 2026 chenlong",
     "targets": [
       "nsis",
       "dmg",

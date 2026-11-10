@@ -2081,8 +2081,9 @@ dependencies = [
 
 [[package]]
 name = "lifeos-morning-journal"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
+ "libc",
  "log",
  "objc2",
  "objc2-app-kit",

@@ -5,7 +5,7 @@
 
 use serde::Serialize;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -22,6 +22,9 @@ const API_RETRY_INTERVAL_MS: u64 = 400;
 /// 放在 Vault 根目录的同步标记文件，会随 Syncthing 同步到所有设备。
 /// 新设备只要 Vault 里有此文件就知道应该自动启动同步。
 const SYNC_MARKER_FILE: &str = ".lifeos-sync";
+/// Syncthing 进程 spawn 后写入的 PID 文件（位于 syncthing 配置目录）。
+/// MAS 沙盒环境下无法用 pkill 按名字杀进程，依赖它精准终止孤儿进程。
+const PID_FILE_NAME: &str = "syncthing.pid";
 
 // ---------------------------------------------------------------------------
 // State
@@ -34,6 +37,8 @@ pub struct SyncState {
 struct RunningSyncthing {
     /// 由本应用启动的进程为 Some；接管外部已有实例时为 None。
     child: Option<CommandChild>,
+    /// PID 文件路径：无 child 句柄（接管场景）或进程崩溃残留时用于终止进程。
+    pid_file: PathBuf,
     port: u16,
     api_key: String,
     device_id: String,
@@ -97,21 +102,7 @@ pub fn auto_start_if_configured(app: &tauri::AppHandle) {
         if has_local_config || has_sync_marker {
             log::info!("无有效同步账号，清理残留的同步配置和进程");
             // 先终止可能残留的 Syncthing 进程
-            #[cfg(target_os = "windows")]
-            {
-                use std::process::Command;
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/IM", "syncthing.exe"])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("pkill")
-                    .args(["-f", "syncthing"])
-                    .status();
-            }
+            kill_orphan_syncthing(&config_dir);
         }
         let _ = fs::remove_file(config_dir.join("config.xml"));
         let _ = fs::remove_file(config_dir.join("syncthing.lock"));
@@ -155,6 +146,111 @@ fn resolve_vault_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     }
     // 3. 默认路径
     app.path().app_data_dir().ok().map(|d| d.join("LifeOS-Vault"))
+}
+
+// ---------------------------------------------------------------------------
+// 进程清理工具
+// ---------------------------------------------------------------------------
+
+/// 定位 macOS App Store 构建中位于 Contents/Helpers 的 Syncthing 可执行文件。
+///
+/// App Store 校验不允许 Contents/MacOS 中出现主程序之外的可执行文件，
+/// scripts/build-appstore.sh 会把 sidecar 移到 Contents/Helpers/syncthing 并重签。
+/// 普通构建（DMG/开发环境）没有该文件，返回 None 走 Tauri 的 sidecar 机制。
+#[cfg(target_os = "macos")]
+fn macos_helpers_syncthing() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.parent()?.join("Helpers").join("syncthing");
+    candidate.is_file().then_some(candidate)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_helpers_syncthing() -> Option<PathBuf> {
+    None
+}
+
+/// 当前是否运行在 macOS App Sandbox 中（MAS 构建）。
+/// 沙盒应用由 launchd 启动时会注入 APP_SANDBOX_CONTAINER_ID 环境变量。
+#[cfg(target_os = "macos")]
+fn running_in_app_sandbox() -> bool {
+    std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_some()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn running_in_app_sandbox() -> bool {
+    false
+}
+
+/// 按 PID 文件终止 Syncthing 进程，返回是否实际发出了终止信号。
+///
+/// PID 存在被系统复用的理论风险，但 Syncthing 每次启动都会重写 PID 文件，
+/// 误杀窗口极小，可以接受。
+fn kill_syncthing_by_pidfile(pid_file: &Path) -> bool {
+    let pid = match fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    {
+        Some(pid) if pid > 0 => pid,
+        _ => return false,
+    };
+    let killed = kill_pid(pid);
+    let _ = fs::remove_file(pid_file);
+    killed
+}
+
+/// 清理孤儿 Syncthing 进程（异常退出后的残留等场景）。
+///
+/// 优先按 PID 文件精准终止；PID 文件缺失且不在 App Sandbox 中时，回退到
+/// 按名字清理（兼容未记录 PID 文件的旧版本留下的孤儿进程）。
+/// MAS 沙盒内无法向沙盒外进程发信号，按名字清理不可用，直接跳过。
+fn kill_orphan_syncthing(config_dir: &Path) {
+    if kill_syncthing_by_pidfile(&config_dir.join(PID_FILE_NAME)) {
+        return;
+    }
+    if running_in_app_sandbox() {
+        log::info!("App Sandbox 环境内，跳过按名字清理 Syncthing 进程");
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", "syncthing.exe"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "syncthing"])
+            .status();
+    }
+}
+
+/// 向指定 PID 发送终止信号（先用 kill(pid, 0) 探测进程是否存活）。
+#[cfg(unix)]
+fn kill_pid(pid: i32) -> bool {
+    unsafe {
+        if libc::kill(pid, 0) != 0 {
+            return false;
+        }
+        log::info!("终止残留 Syncthing 进程 pid={pid}");
+        libc::kill(pid, libc::SIGKILL) == 0
+    }
+}
+
+#[cfg(windows)]
+fn kill_pid(pid: i32) -> bool {
+    use std::process::Command;
+    log::info!("终止残留 Syncthing 进程 pid={pid}");
+    Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +384,7 @@ pub fn start_syncthing(
                                 configure_vault_folder(port, &existing_key, id, vault_path, folder_id)?;
                                 *guard = Some(RunningSyncthing {
                                     child: None,
+                                    pid_file: config_dir.join(PID_FILE_NAME),
                                     port,
                                     api_key: existing_key,
                                     device_id: id.to_string(),
@@ -304,35 +401,27 @@ pub fn start_syncthing(
         let _ = fs::remove_file(config_dir.join("syncthing.lock"));
     } else if config_dir.join("syncthing.lock").exists() {
         // config.xml 已被清理但锁文件残留 → 可能有旧的孤儿进程占用端口
-        // 尝试终止所有 Syncthing 进程以便重新启动
+        // 终止残留的 Syncthing 进程以便重新启动
         log::info!("检测到残留锁文件，尝试清理孤儿 Syncthing 进程");
-        #[cfg(target_os = "windows")]
-        {
-            use std::process::Command;
-            let _ = Command::new("taskkill")
-                .args(["/F", "/IM", "syncthing.exe"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = std::process::Command::new("pkill")
-                .args(["-f", "syncthing"])
-                .status();
-        }
+        kill_orphan_syncthing(&config_dir);
         thread::sleep(Duration::from_millis(500));
         let _ = fs::remove_file(config_dir.join("syncthing.lock"));
     }
 
     // 3. 启动 sidecar 进程（固定 GUI 端口）
     let gui_addr = format!("127.0.0.1:{port}");
-    let (_rx, child) = app
-        .shell()
-        .sidecar("syncthing")
-        .map_err(|e| {
-            format!("未找到 Syncthing 程序，请确认已正确安装：{e}")
-        })?
+    let shell = app.shell();
+    // MAS 构建时打包脚本会把 sidecar 移到 Contents/Helpers/（App Store 的 bundle
+    // 结构要求），优先使用该路径；普通构建/开发环境走 Tauri sidecar 机制（主程序同目录）。
+    let command = match macos_helpers_syncthing() {
+        Some(path) => shell.command(path),
+        None => shell
+            .sidecar("syncthing")
+            .map_err(|e| {
+                format!("未找到 Syncthing 程序，请确认已正确安装：{e}")
+            })?,
+    };
+    let (_rx, child) = command
         .args([
             "--no-browser",
             "--no-upgrade",
@@ -342,6 +431,9 @@ pub fn start_syncthing(
         ])
         .spawn()
         .map_err(|e| format!("启动 Syncthing 失败：{e}"))?;
+    // 记录 PID：沙盒环境（MAS）禁止 pkill 按名字清理，孤儿进程依赖此文件精准终止
+    let pid_file = config_dir.join(PID_FILE_NAME);
+    let _ = fs::write(&pid_file, child.pid().to_string());
 
     // 4. 等待 config.xml 生成
     thread::sleep(Duration::from_millis(STARTUP_WAIT_MS));
@@ -392,6 +484,7 @@ pub fn start_syncthing(
     // 8. 保存运行状态
     *guard = Some(RunningSyncthing {
         child: Some(child),
+        pid_file,
         port,
         api_key,
         device_id: device_id.clone(),
@@ -412,6 +505,10 @@ pub fn stop_syncthing(state: &SyncState) -> Result<(), String> {
             child
                 .kill()
                 .map_err(|e| format!("停止 Syncthing 失败：{e}"))?;
+            let _ = fs::remove_file(&running.pid_file);
+        } else {
+            // 接管的外部实例没有 child 句柄，通过 PID 文件终止
+            kill_syncthing_by_pidfile(&running.pid_file);
         }
     }
     Ok(())

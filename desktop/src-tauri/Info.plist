@@ -9,5 +9,8 @@
 		<string>zh-Hans</string>
 		<string>en</string>
 	</array>
+	<!-- App Store 出口合规：仅使用标准 TLS/加密算法，属豁免范围 -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 </dict>
 </plist>
