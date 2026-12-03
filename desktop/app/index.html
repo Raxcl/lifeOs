@@ -2499,7 +2499,7 @@
             <button class="btn secondary" type="button" id="openSyncPageBtn">打开同步管理</button>
           </div>
         </div>
-        <div class="settings-field">
+        <div class="settings-field" id="supportAuthorField">
           <label>支持作者</label>
           <p class="settings-help">如果时光手帐帮你留住了日常，可以请作者喝杯咖啡。</p>
           <div class="template-actions">
@@ -2833,6 +2833,7 @@
     boot();
 
     async function boot() {
+      await applyDistribution();
       if (!tauriInvoke) {
         updateVaultLabel();
         el.calendarNotice.textContent = "当前不是桌面环境，内容会临时保存在浏览器本地。";
@@ -2842,6 +2843,20 @@
       await loadMonth();
       await loadDatabasePreview();
       selectDate(state.selectedDate);
+    }
+
+    async function applyDistribution() {
+      let distribution = "standard";
+      try {
+        distribution = await invoke("get_app_distribution", {});
+      } catch {}
+      if (distribution !== "mas") return;
+      // MAS 合规（3.1.1）：非 IAP 捐赠不允许，直接移除入口与弹窗
+      document.getElementById("supportAuthorField")?.remove();
+      el.donationOverlay?.remove();
+      el.donationOverlay = null;
+      el.donationClose = null;
+      el.supportAuthorButton = null;
     }
 
     async function invoke(command, args) {
@@ -2858,6 +2873,10 @@
       const vaultDir = localStorage.getItem(settingsKey) || "本机预览 / LifeOS-Vault";
 
       const imagesDirKey = "lifeos-settings:images-dir";
+
+      if (command === "get_app_distribution") {
+        return "standard";
+      }
 
       if (command === "get_vault_settings") {
         return {

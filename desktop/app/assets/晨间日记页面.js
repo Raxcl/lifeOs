@@ -1599,6 +1599,7 @@
         const freeNotes = textOrBlank(form["brain-dump"]);
         const annualGoals = (form.annualGoals || []).map((goal) => String(goal?.text || "").trim()).filter(Boolean);
         const progress = String(form["yesterday-progress"] || "").trim();
+        const improve = String(form["yesterday-improve"] || "").trim();
         const learn = String(form["yesterday-learn"] || "").trim();
         const bodyTags = (form.bodyTags || []).filter(Boolean).join("、");
         const healthSignal = String(form["health-signal"] || "").trim();
@@ -1638,10 +1639,11 @@
           habits.map(([label, checked]) => `- [${checked ? "x" : " "}] ${label}`).join("\n"),
         ];
 
-        if (progress || learn) {
-          parts.push("", "## 昨日有没有日拱一卒");
-          if (progress) parts.push(`- 进：${progress}`);
-          if (learn) parts.push(`- 学：${learn}`);
+        if (progress || improve || learn) {
+          parts.push("", "## 昨日复盘");
+          if (progress) parts.push(`- 完：${progress}`);
+          if (improve) parts.push(`- 改：${improve}`);
+          if (learn) parts.push(`- 获：${learn}`);
         }
 
         if (bodyTags || healthSignal) {
@@ -1698,9 +1700,10 @@
           "推进了核心任务": "habit-focus",
           "晚上做了简短回看": "habit-review"
         });
-        parseStatusLines(findSection(sections, ["昨日有没有日拱一卒"])).forEach(([key, value]) => {
-          if (key === "进") form["yesterday-progress"] = value;
-          if (key === "学") form["yesterday-learn"] = value;
+        parseStatusLines(findSection(sections, ["昨日复盘", "昨日有没有日拱一卒"])).forEach(([key, value]) => {
+          if (key === "完" || key === "进") form["yesterday-progress"] = value;
+          if (key === "改") form["yesterday-improve"] = value;
+          if (key === "获" || key === "学") form["yesterday-learn"] = value;
         });
         parseStatusLines(findSection(sections, ["今天身体有没有提醒我什么", "身体健康注意了吗"])).forEach(([key, value]) => {
           if (key === "标签") form.bodyTags = value.split(/[、,，\s]+/).map((tag) => tag.trim()).filter(Boolean);

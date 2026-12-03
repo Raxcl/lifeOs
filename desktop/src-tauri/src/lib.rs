@@ -99,10 +99,12 @@ struct VisualTemplate {
     illustration: String,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct AppSettings {
     #[serde(default)]
     vault_dir: Option<String>,
+    #[serde(default)]
+    vault_dir_bookmark: Option<String>,
     #[serde(default)]
     app_icon_source: Option<String>,
     #[serde(default)]
@@ -493,6 +495,209 @@ fn env_vault_root() -> Option<PathBuf> {
     }
 
     None
+}
+
+/// MAS 构建判定：只有 scripts/build-appstore.sh 产出的包会嵌入
+/// Contents/embedded.provisionprofile，DMG/开发构建均没有。
+#[cfg(target_os = "macos")]
+fn is_mas_distribution() -> bool {
+    std::env::current_exe()
+        .ok()
+        // 可执行文件在 Contents/MacOS/，描述文件在 Contents/embedded.provisionprofile
+        .and_then(|exe| exe.parent().and_then(|dir| dir.parent()).map(|dir| dir.join("embedded.provisionprofile")))
+        .is_some_and(|path| path.is_file())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_mas_distribution() -> bool {
+    false
+}
+
+#[tauri::command]
+fn get_app_distribution() -> &'static str {
+    if is_mas_distribution() {
+        "mas"
+    } else {
+        "standard"
+    }
+}
+
+/// 为用户选择的 Vault 目录创建 security-scoped bookmark（base64）。
+#[cfg(target_os = "macos")]
+fn mas_create_vault_bookmark(path: &Path) -> Result<String, String> {
+    use objc2_foundation::{
+        NSDataBase64EncodingOptions, NSString, NSURL, NSURLBookmarkCreationOptions,
+    };
+
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.display().to_string()));
+    let data = url
+        .bookmarkDataWithOptions_includingResourceValuesForKeys_relativeToURL_error(
+            NSURLBookmarkCreationOptions::WithSecurityScope,
+            None,
+            None,
+        )
+        .map_err(|error| format!("创建目录访问书签失败：{error:?}"))?;
+
+    Ok(data.base64EncodedStringWithOptions(NSDataBase64EncodingOptions(0)).to_string())
+}
+
+/// 解析书签并启动安全作用域访问（进程生命周期内保持）。
+/// 返回目录路径与书签是否过期。
+#[cfg(target_os = "macos")]
+fn mas_resolve_vault_bookmark(base64: &str) -> Result<(PathBuf, bool), String> {
+    use objc2::{runtime::Bool, AnyThread};
+    use objc2_foundation::{
+        NSData, NSDataBase64DecodingOptions, NSString, NSURL, NSURLBookmarkResolutionOptions,
+    };
+
+    let encoded = NSString::from_str(base64);
+    let data = NSData::initWithBase64EncodedString_options(
+        NSData::alloc(),
+        &encoded,
+        NSDataBase64DecodingOptions(0),
+    )
+    .ok_or_else(|| "目录访问书签格式无效".to_string())?;
+
+    let mut stale = Bool::new(false);
+    let url = unsafe {
+        NSURL::URLByResolvingBookmarkData_options_relativeToURL_bookmarkDataIsStale_error(
+            &data,
+            NSURLBookmarkResolutionOptions::WithSecurityScope,
+            None,
+            &mut stale,
+        )
+    }
+    .map_err(|error| format!("解析目录访问书签失败：{error:?}"))?;
+
+    unsafe {
+        url.startAccessingSecurityScopedResource();
+    }
+    let path = url
+        .path()
+        .map(|value| PathBuf::from(value.to_string()))
+        .ok_or_else(|| "目录访问书签缺少路径".to_string())?;
+    Ok((path, stale.as_bool()))
+}
+
+/// MAS 启动时恢复用户选择的 Vault（2.4.5(i)：用户文档不得放在沙盒容器）。
+/// 返回 true 表示 Vault 已就绪；false 表示需要通过对话框选择目录。
+#[cfg(target_os = "macos")]
+fn restore_mas_vault(app: &tauri::AppHandle) -> bool {
+    // 隔离演示/截图 Vault 通过环境变量指定，不弹选择框
+    if env_vault_root().is_some() {
+        return true;
+    }
+
+    let settings = read_app_settings(app).unwrap_or_default();
+    if let Some(value) = settings
+        .vault_dir
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+    {
+        let path = PathBuf::from(&value);
+        match settings.vault_dir_bookmark.as_deref() {
+            Some(bookmark) => match mas_resolve_vault_bookmark(bookmark) {
+                Ok((resolved, stale)) => {
+                    if stale || resolved != path {
+                        let mut updated = settings.clone();
+                        updated.vault_dir = Some(resolved.display().to_string());
+                        match mas_create_vault_bookmark(&resolved) {
+                            Ok(new_bookmark) => updated.vault_dir_bookmark = Some(new_bookmark),
+                            Err(err) => log::warn!("MAS 更新书签失败：{err}"),
+                        }
+                        let _ = write_app_settings(app, &updated);
+                    }
+                    return true;
+                }
+                Err(err) => log::warn!("MAS 书签恢复失败，重新选择目录：{err}"),
+            },
+            // 历史版本配置没有书签：路径仍有效就补建
+            None if path.is_dir() => {
+                if let Ok(bookmark) = mas_create_vault_bookmark(&path) {
+                    let mut updated = settings.clone();
+                    updated.vault_dir_bookmark = Some(bookmark);
+                    let _ = write_app_settings(app, &updated);
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    false
+}
+
+/// 选择完成后：刷新前端、恢复/更新同步服务
+#[cfg(target_os = "macos")]
+fn mas_after_vault_selected(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.eval("location.reload()");
+    }
+    if let Some(state) = app.try_state::<sync::SyncState>() {
+        if let Ok(path) = vault_root(app) {
+            sync::notify_vault_path_changed(&state, &path);
+        }
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        sync::auto_start_if_configured(&handle);
+    });
+}
+
+/// 异步弹出目录选择（在事件循环运行后调用，避免 setup 阶段阻塞主线程）
+#[cfg(target_os = "macos")]
+fn mas_pick_and_save_vault(app: &tauri::AppHandle) {
+    let mut dialog = app.dialog().file().set_title("选择日记本存储位置");
+    if let Ok(documents) = app.path().document_dir() {
+        dialog = dialog.set_directory(documents);
+    }
+
+    let app = app.clone();
+    dialog.pick_folder(move |selected| {
+        let Some(selected) = selected else {
+            app.dialog()
+                .message("时光手帐需要把日记保存在你选择的文件夹中。请重新启动应用并选择存储位置。")
+                .title("需要选择存储位置")
+                .blocking_show();
+            std::process::exit(0);
+        };
+        let value = match dialog_path_to_string(selected) {
+            Ok(value) => value,
+            Err(err) => {
+                log::warn!("读取选择路径失败：{err}");
+                mas_pick_and_save_vault(&app);
+                return;
+            }
+        };
+        let path = PathBuf::from(&value);
+        if let Err(err) = ensure_vault_dirs(&path) {
+            app.dialog()
+                .message(format!("无法在该位置创建日记本：{err}"))
+                .title("存储位置不可用")
+                .blocking_show();
+            mas_pick_and_save_vault(&app);
+            return;
+        }
+
+        let mut settings = read_app_settings(&app).unwrap_or_default();
+        settings.vault_dir = Some(value);
+        match mas_create_vault_bookmark(&path) {
+            Ok(bookmark) => {
+                let _ = mas_resolve_vault_bookmark(&bookmark);
+                settings.vault_dir_bookmark = Some(bookmark);
+            }
+            Err(err) => log::warn!("MAS 创建书签失败：{err}"),
+        }
+        if let Err(err) = write_app_settings(&app, &settings) {
+            app.dialog()
+                .message(format!("保存存储位置失败：{err}"))
+                .title("设置保存失败")
+                .blocking_show();
+            mas_pick_and_save_vault(&app);
+            return;
+        }
+        mas_after_vault_selected(&app);
+    });
 }
 
 fn default_vault_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -1918,6 +2123,16 @@ fn set_vault_dir(app: tauri::AppHandle, path: String) -> Result<VaultSettings, S
     ensure_vault_dirs(&path)?;
     let mut settings = read_app_settings(&app)?;
     settings.vault_dir = Some(path.display().to_string());
+    #[cfg(target_os = "macos")]
+    if is_mas_distribution() {
+        match mas_create_vault_bookmark(&path) {
+            Ok(bookmark) => {
+                let _ = mas_resolve_vault_bookmark(&bookmark);
+                settings.vault_dir_bookmark = Some(bookmark);
+            }
+            Err(err) => log::warn!("MAS 创建日记本访问书签失败：{err}"),
+        }
+    }
     write_app_settings(&app, &settings)?;
     // 通知正在运行的 Syncthing 更新同步文件夹路径
     if let Some(state) = app.try_state::<sync::SyncState>() {
@@ -1930,11 +2145,17 @@ fn set_vault_dir(app: tauri::AppHandle, path: String) -> Result<VaultSettings, S
 fn reset_vault_dir(app: tauri::AppHandle) -> Result<VaultSettings, String> {
     let mut settings = read_app_settings(&app)?;
     settings.vault_dir = None;
+    settings.vault_dir_bookmark = None;
     write_app_settings(&app, &settings)?;
-    // 通知正在运行的 Syncthing 更新为默认路径
+    // MAS 不允许回落到沙盒容器，重置后立即重新选择目录
+    #[cfg(target_os = "macos")]
+    if is_mas_distribution() {
+        mas_pick_and_save_vault(&app);
+    }
+    // 通知正在运行的 Syncthing 更新为当前生效路径
     if let Some(state) = app.try_state::<sync::SyncState>() {
-        if let Ok(default_path) = default_vault_root(&app) {
-            sync::notify_vault_path_changed(&state, &default_path);
+        if let Ok(path) = vault_root(&app) {
+            sync::notify_vault_path_changed(&state, &path);
         }
     }
     vault_settings(&app)
@@ -3008,6 +3229,47 @@ mod tests {
     }
 
     #[test]
+    fn app_settings_round_trips_vault_bookmark() {
+        let settings = AppSettings {
+            vault_dir: Some("/tmp/demo-vault".to_string()),
+            vault_dir_bookmark: Some("Ym9va21hcms=".to_string()),
+            ..Default::default()
+        };
+        let raw = serde_json::to_string(&settings).expect("serialize settings");
+        let parsed: AppSettings = serde_json::from_str(&raw).expect("deserialize settings");
+        assert_eq!(parsed.vault_dir_bookmark.as_deref(), Some("Ym9va21hcms="));
+
+        let legacy: AppSettings = serde_json::from_str(r#"{"vault_dir":"/tmp/demo"}"#)
+            .expect("legacy settings without bookmark");
+        assert!(legacy.vault_dir_bookmark.is_none());
+    }
+
+    #[test]
+    fn cargo_test_is_not_mas_distribution() {
+        assert!(!is_mas_distribution());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mas_vault_bookmark_round_trip() {
+        let dir = temp_dir("mas-bookmark");
+        let bookmark = mas_create_vault_bookmark(&dir).expect("create bookmark");
+        let (resolved, _stale) = mas_resolve_vault_bookmark(&bookmark).expect("resolve bookmark");
+        assert_eq!(
+            fs::canonicalize(&resolved).expect("canonical resolved"),
+            fs::canonicalize(&dir).expect("canonical original")
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mas_vault_bookmark_rejects_invalid_base64() {
+        assert!(mas_resolve_vault_bookmark("not base64 !!!").is_err());
+    }
+
+    #[test]
     fn configured_vault_path_requires_absolute_path() {
         assert!(configured_vault_path("LifeOS-Vault").is_err());
         assert!(configured_vault_path("   ").unwrap().is_none());
@@ -3345,6 +3607,15 @@ pub fn run() {
                     .build(),
             )?;
             let _ = ICON_STAMP;
+            // MAS：用户文档不得存入沙盒容器，先尝试恢复用户选择的 Vault 目录
+            #[cfg(target_os = "macos")]
+            let mas_vault_ready = if is_mas_distribution() {
+                restore_mas_vault(app.handle())
+            } else {
+                true
+            };
+            #[cfg(not(target_os = "macos"))]
+            let mas_vault_ready = true;
             if let Some(window) = app.get_webview_window("main") {
                 // macOS: 启用原生标题栏（红绿灯按钮）
                 #[cfg(target_os = "macos")]
@@ -3427,14 +3698,21 @@ pub fn run() {
             }
 
             // 自动恢复同步服务：如果之前配置过 Syncthing，应用启动时自动拉起
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                sync::auto_start_if_configured(&handle);
-            });
+            // MAS 首次启动需先选择 Vault 目录，选择完成后再恢复同步
+            if mas_vault_ready {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    sync::auto_start_if_configured(&handle);
+                });
+            } else {
+                #[cfg(target_os = "macos")]
+                mas_pick_and_save_vault(app.handle());
+            }
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_app_distribution,
             get_vault_settings,
             pick_vault_dir,
             pick_app_icon_source,
